@@ -344,26 +344,21 @@ impl FcInner {
         debug!(sl(), "Request RESPONSE {:?} {:?}", &status, resp);
         if status.is_success() {
             return Ok(resp);
-        } else {
-            let body = resp.into_body().collect().await?.to_bytes();
-            if body.is_empty() {
-                debug!(sl(), "Request FAILED WITH STATUS: {:?}", status);
-                None
-            } else {
-                let body = String::from_utf8_lossy(&body).into_owned();
-                debug!(
-                    sl(),
-                    "Request FAILED WITH STATUS: {:?} and BODY: {:?}", status, body
-                );
-                Some(body)
-            };
         }
-
-        Err(anyhow::anyhow!(
-            "After {} attempts, it
-                            still doesn't work.",
-            REQUEST_RETRY
-        ))
+        let body_bytes = resp.into_body().collect().await?.to_bytes();
+        let detail = if body_bytes.is_empty() {
+            format!("status {status}, empty body")
+        } else {
+            format!(
+                "status {status}: {}",
+                String::from_utf8_lossy(&body_bytes)
+            )
+        };
+        // Firecracker fault bodies carry the actionable reason (e.g.
+        // snapshot/load path errors); surface at warn so operators do
+        // not have to enable shim-wide debug to diagnose them.
+        warn!(sl(), "Firecracker request failed: {}", detail);
+        Err(anyhow::anyhow!("Firecracker request failed: {detail}"))
     }
     pub(crate) fn cleanup_resource(&self) -> Result<()> {
         if self.jailed {

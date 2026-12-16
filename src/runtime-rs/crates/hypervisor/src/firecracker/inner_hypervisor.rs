@@ -354,9 +354,22 @@ impl FcInner {
         })?;
         let (memory, state) = self.require_snapshot_files(&dir)?;
 
-        // The new pod's tap (in its own netns) is not the tap the
-        // snapshot was taken against; Firecracker requires the
-        // recorded name to exist unless overridden.
+        // Network: device IDs are random per boot (device_manager
+        // `dev_<randhex>`), so a fresh pod's recorded override can
+        // never name the snapshot's device (FC: 'Unknown Network
+        // Device'). Kata tap names are deterministic per netns
+        // (`tap{idx}_kata`, single-interface pods: `tap0_kata`) and
+        // FC runs in the new pod's netns where the new tap already
+        // exists under that name, so same-name restore needs no
+        // overrides. (Overrides become usable once device IDs are
+        // deterministic or read back from the state file.)
+        if !self.snapshot_network_overrides.is_empty() {
+            info!(
+                sl(),
+                "Snapshot restore: relying on same-name taps {:?}; ignoring recorded overrides (random device IDs cannot match snapshot)",
+                self.snapshot_network_overrides
+            );
+        }
         let mut body = serde_json::json!({
             "snapshot_path": self.fc_snapshot_path(&state).to_string_lossy(),
             "mem_backend": {
@@ -366,16 +379,6 @@ impl FcInner {
             "resume_vm": false,
             "clock_realtime": true,
         });
-        if !self.snapshot_network_overrides.is_empty() {
-            body["network_overrides"] = serde_json::json!(self
-                .snapshot_network_overrides
-                .iter()
-                .map(|(iface_id, tap)| serde_json::json!({
-                    "iface_id": iface_id,
-                    "host_dev_name": tap,
-                }))
-                .collect::<Vec<_>>());
-        }
         // The vsock UDS path is a property of this pod's vm_path.
         let vsock_path = match self.jailed {
             false => [self.vm_path.as_str(), FC_AGENT_SOCKET_NAME].join("/"),
@@ -723,11 +726,13 @@ mod tests {
         assert!(body.contains("\"Resumed\""), "body: {body}");
 
         fc.snapshot_dir = Some(snap_dir.clone());
-        fc.snapshot_network_overrides = vec![("eth0".into(), "tap-new".into())];
+        fc.snapshot_network_overrides = vec![("dev_randomhex".into(), "tap0_kata".into())];
         fc.load_snapshot().await.unwrap();
         let (line, body) = received.recv().await.unwrap();
         assert_eq!(line, "PUT /snapshot/load");
-        assert!(body.contains("tap-new"), "body: {body}");
+        // Random per-boot device IDs can never match the snapshot's,
+        // so no overrides are sent; same-name tap restore is used.
+        assert!(!body.contains("network_overrides"), "body: {body}");
         assert!(body.contains("clock_realtime"), "body: {body}");
         assert!(body.contains("vsock_override"), "body: {body}");
 

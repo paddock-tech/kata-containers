@@ -29,6 +29,13 @@ pub const ROOT: &str = "root";
 /// be owned by the operator and is expected to have been unsealed onto
 /// the same node that took the snapshot (same kernel, same Firecracker
 /// version — snapshot format is binary-tied).
+///
+/// Besides `memory` and `state` the directory holds `drive<N>`, the disk
+/// behind each drive the snapshotted VM had attached (a file, a block device
+/// or a symlink to one). The restored guest writes to them, so every restore
+/// needs its own copy or clone. Keep the directory on disk, not tmpfs:
+/// Firecracker writes `memory` from inside the pod's memory cgroup, where
+/// tmpfs pages cannot be reclaimed and get it OOM-killed half way.
 pub const FC_SNAPSHOT_DIR_ANNOTATION: &str = "io.katacontainers.snapshot-dir";
 
 /// File name of the guest-memory image inside a snapshot directory,
@@ -234,13 +241,22 @@ impl FcInner {
         // Kernel + rootfs image binds (same dst names as cold boot).
         self.get_resource(self.config.boot_info.kernel.as_str(), FC_KERNEL)?;
         self.get_resource(self.config.boot_info.image.as_str(), FC_ROOT_FS)?;
-        // Placeholder drive files drive1..DRIVE_POOL_END (empty files,
-        // exactly as cold boot creates before registering them; the
-        // snapshot's device state references these paths).
+        // Drives drive1..DRIVE_POOL_END, which the snapshot's device state
+        // references: the kept disk where the snapshot has one, else the
+        // empty placeholder a cold boot registers.
         for i in 1..crate::firecracker::fc_api::DRIVE_POOL_END {
-            let p = jail_root.join(format!("drive{i}"));
-            if !p.exists() {
-                let _ = std::fs::File::create(&p);
+            let name = format!("drive{i}");
+            let placeholder = jail_root.join(&name);
+            if !placeholder.exists() {
+                std::fs::File::create(&placeholder)
+                    .with_context(|| format!("create {}", placeholder.display()))?;
+            }
+            // The guest has its filesystems mounted: it must find the disks
+            // it was saved with, an empty file corrupts them.
+            let kept = self.snapshot_dir.as_ref().map(|dir| dir.join(&name));
+            if let Some(kept) = kept.filter(|kept| kept.exists()) {
+                self.get_resource(&kept.to_string_lossy(), &name)
+                    .with_context(|| format!("attach kept disk {}", kept.display()))?;
             }
         }
         if let Some(dir) = self.snapshot_dir.clone() {
@@ -304,7 +320,7 @@ impl FcInner {
     /// when jailed (`/<basename>` under the jail root). The load
     /// request then uses jail-absolute paths, which Firecracker
     /// resolves inside its chroot.
-    fn jail_snapshot_dir_name(&self) -> String {
+    pub(crate) fn jail_snapshot_dir_name(&self) -> String {
         // Fixed name: avoids leaking host path structure into the jail
         // and collides with nothing the jailer creates.
         "snapload".to_string()

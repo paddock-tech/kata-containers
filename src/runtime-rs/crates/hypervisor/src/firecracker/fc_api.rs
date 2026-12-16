@@ -371,6 +371,7 @@ impl FcInner {
                 self.umount_jail_resource(&[DRIVE_PREFIX, &i.to_string()].concat())?;
             }
 
+            self.umount_jail_resource(&self.jail_snapshot_dir_name())?;
             self.umount_jail_resource("")?;
         }
         // The VM directory itself is removed by cleanup() through

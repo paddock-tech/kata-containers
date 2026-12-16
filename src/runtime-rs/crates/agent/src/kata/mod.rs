@@ -8,6 +8,7 @@ mod agent;
 mod trans;
 
 use std::{
+    collections::HashMap,
     os::unix::io::RawFd,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,6 +19,10 @@ use std::{
 use anyhow::{Context, Result};
 use kata_types::config::Agent as AgentConfig;
 use nix::sys::socket::{shutdown, Shutdown};
+use protobuf::{
+    reflect::{ReflectValueBox, ReflectValueRef},
+    MessageFull,
+};
 use protocols::{
     agent::{Interfaces, ListInterfacesRequest},
     agent_ttrpc_async as agent_ttrpc, health_ttrpc_async as health_ttrpc,
@@ -69,9 +74,38 @@ pub struct KataAgent {
     reconnecting: AtomicBool,
     reconnect_generation: AtomicU64,
     reconnected: Notify,
+    /// Host container ID -> guest container ID, see `alias_container`.
+    container_aliases: std::sync::RwLock<HashMap<String, String>>,
+}
+
+/// Replace the message's top-level `container_id`, if it has one that `lookup` maps.
+fn map_container_id<M: MessageFull>(msg: &mut M, lookup: impl Fn(&str) -> Option<String>) {
+    let Some(field) = M::descriptor().field_by_name("container_id") else {
+        return;
+    };
+    let mapped = match field.get_singular_field_or_default(msg) {
+        ReflectValueRef::String(id) => lookup(id),
+        _ => None,
+    };
+    if let Some(id) = mapped {
+        field.set_singular_field(msg, ReflectValueBox::String(id));
+    }
 }
 
 impl KataAgent {
+    fn to_guest_id<M: MessageFull>(&self, msg: &mut M) {
+        let aliases = self.container_aliases.read().unwrap();
+        map_container_id(msg, |id| aliases.get(id).cloned());
+    }
+
+    fn to_host_id<M: MessageFull>(&self, msg: &mut M) {
+        let aliases = self.container_aliases.read().unwrap();
+        map_container_id(msg, |id| {
+            let alias = aliases.iter().find(|(_, guest)| *guest == id);
+            alias.map(|(host, _)| host.clone())
+        });
+    }
+
     pub fn new(config: AgentConfig) -> Self {
         KataAgent {
             inner: Arc::new(RwLock::new(KataAgentInner {
@@ -84,6 +118,7 @@ impl KataAgent {
             reconnecting: AtomicBool::new(false),
             reconnect_generation: AtomicU64::new(0),
             reconnected: Notify::new(),
+            container_aliases: Default::default(),
         }
     }
 
@@ -318,6 +353,35 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn aliased_container_ids_are_mapped_both_ways() {
+        use crate::AgentManager;
+        use protocols::agent::{OOMEvent, SignalProcessRequest};
+
+        let agent = KataAgent::new(AgentConfig::default());
+        agent.alias_container("new", "saved").await.unwrap();
+        // A restarted container must not be taken for the saved one again.
+        assert!(agent.alias_container("newer", "saved").await.is_err());
+
+        for (host, guest) in [("new", "saved"), ("other", "other")] {
+            let mut req = SignalProcessRequest {
+                container_id: host.to_string(),
+                ..Default::default()
+            };
+            agent.to_guest_id(&mut req);
+            assert_eq!(req.container_id, guest);
+
+            let mut event = OOMEvent {
+                container_id: guest.to_string(),
+                ..Default::default()
+            };
+            agent.to_host_id(&mut event);
+            assert_eq!(event.container_id, host);
+        }
+        // A message without a container ID is left alone.
+        agent.to_guest_id(&mut ListInterfacesRequest::new());
+    }
 
     #[tokio::test]
     async fn failed_reconnect_releases_pending_rpcs() {

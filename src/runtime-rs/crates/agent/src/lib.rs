@@ -58,6 +58,12 @@ pub trait AgentManager: Send + Sync {
     async fn stop(&self);
     async fn disconnect(&self) -> Result<()>;
 
+    /// Address the guest container `guest_id` by the host's `host_id`. A guest
+    /// restored from a VM snapshot keeps the container IDs it was saved with.
+    async fn alias_container(&self, _host_id: &str, _guest_id: &str) -> Result<()> {
+        Err(anyhow::anyhow!("container ID aliases are not supported"))
+    }
+
     async fn agent_sock(&self) -> Result<String>;
     async fn agent_config(&self) -> AgentConfig;
 }

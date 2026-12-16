@@ -52,6 +52,16 @@ impl AgentManager for KataAgent {
     async fn disconnect(&self) -> Result<()> {
         self.disconnect().await.context("disconnect agent")
     }
+
+    async fn alias_container(&self, host_id: &str, guest_id: &str) -> Result<()> {
+        let mut aliases = self.container_aliases.write().unwrap();
+        anyhow::ensure!(
+            !aliases.values().any(|guest| guest == guest_id),
+            "guest container {guest_id} was already taken over"
+        );
+        aliases.insert(host_id.to_string(), guest_id.to_string());
+        Ok(())
+    }
 }
 
 // implement for health service
@@ -80,7 +90,8 @@ macro_rules! impl_agent {
         impl Agent for KataAgent {
             $(async fn $name(&self, req: $req) -> Result<$resp> {
                 let result = async {
-                    let r = req.into();
+                    let mut r = req.into();
+                    self.to_guest_id(&mut r);
                     let (client, mut timeout, _) = self.get_agent_client().await.context("get client")?;
 
                     // update new timeout
@@ -88,7 +99,8 @@ macro_rules! impl_agent {
                         timeout = v;
                     }
 
-                    let resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
+                    let mut resp = client.$name(new_ttrpc_ctx(timeout * MILLISECOND_TO_NANOSECOND), &r).await?;
+                    self.to_host_id(&mut resp);
                     Ok(resp.into())
                 };
                 // Background callers such as shim-mgmt have no trace to join.
@@ -100,7 +112,8 @@ macro_rules! impl_agent {
             })*
 
             $(async fn $retry(&self, req: $retry_req) -> Result<$retry_resp> {
-                let req = req.into();
+                let mut req = req.into();
+                self.to_guest_id(&mut req);
                 loop {
                     let (client, generation) = self.reconnecting_client().await?;
                     match client.$retry(new_ttrpc_ctx(0), &req).await {

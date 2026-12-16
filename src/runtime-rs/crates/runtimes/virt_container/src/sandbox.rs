@@ -1664,7 +1664,7 @@ impl Sandbox for VirtSandbox {
         self.set_agent_policy().await.context("set agent policy")?;
 
         self.resource_manager
-            .setup_after_start_vm()
+            .setup_after_start_vm(restored.is_some())
             .await
             .context("setup device after start vm")?;
 

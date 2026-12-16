@@ -126,9 +126,9 @@ impl ResourceManager {
     }
 
     #[instrument]
-    pub async fn setup_after_start_vm(&self) -> Result<()> {
+    pub async fn setup_after_start_vm(&self, restored: bool) -> Result<()> {
         let mut inner = self.inner.write().await;
-        inner.setup_after_start_vm().await
+        inner.setup_after_start_vm(restored).await
     }
 
     /// Poll the netns until interfaces exist (Docker 26+). Returns whether
@@ -202,7 +202,7 @@ impl ResourceManager {
             return Ok(());
         }
         inner
-            .apply_network_to_agent(network.as_ref())
+            .apply_network_to_agent(network.as_ref(), false)
             .await
             .context("apply network to agent")
     }

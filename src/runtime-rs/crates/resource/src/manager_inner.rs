@@ -442,8 +442,12 @@ impl ResourceManagerInner {
         Ok(())
     }
 
-    async fn handle_routes(&self, network: &dyn Network) -> Result<()> {
-        let routes = network.routes().await.context("routes")?;
+    async fn handle_routes(&self, network: &dyn Network, restored: bool) -> Result<()> {
+        let mut routes = network.routes().await.context("routes")?;
+        if restored {
+            let interfaces = network.interfaces().await.context("get interfaces")?;
+            routes = with_preferred_source(routes, &interfaces);
+        }
         if !routes.is_empty() {
             info!(sl!(), "update routes {:?}", routes);
             self.agent
@@ -456,7 +460,9 @@ impl ResourceManagerInner {
         Ok(())
     }
 
-    pub async fn setup_after_start_vm(&mut self) -> Result<()> {
+    /// `restored`: the guest comes from a VM snapshot, with the network
+    /// configuration it was saved with.
+    pub async fn setup_after_start_vm(&mut self, restored: bool) -> Result<()> {
         self.cgroups_resource
             .setup_after_start_vm(self.hypervisor.as_ref())
             .await
@@ -477,7 +483,8 @@ impl ResourceManagerInner {
             // update_interface to the agent.
             resolve_physical_endpoint_pci_paths(network.as_ref(), self.hypervisor.as_ref()).await;
 
-            self.apply_network_to_agent(network.as_ref()).await?;
+            self.apply_network_to_agent(network.as_ref(), restored)
+                .await?;
         }
 
         if let Some(swap) = self.swap_resource.as_ref() {
@@ -487,14 +494,20 @@ impl ResourceManagerInner {
         Ok(())
     }
 
-    pub async fn apply_network_to_agent(&self, network: &dyn Network) -> Result<()> {
+    pub async fn apply_network_to_agent(
+        &self,
+        network: &dyn Network,
+        restored: bool,
+    ) -> Result<()> {
         self.handle_interfaces(network)
             .await
             .context("handle interfaces")?;
         self.handle_neighbours(network)
             .await
             .context("handle neighbors")?;
-        self.handle_routes(network).await.context("handle routes")?;
+        self.handle_routes(network, restored)
+            .await
+            .context("handle routes")?;
         Ok(())
     }
 
@@ -1625,14 +1638,73 @@ fn vfio_pci_driver(mode: &str) -> &'static str {
     }
 }
 
+/// Make routes without a source prefer their interface's own address. The agent
+/// adds addresses but keeps the ones a restored guest was saved with, and the
+/// kernel would go on sending from those.
+fn with_preferred_source(
+    routes: Vec<agent::Route>,
+    interfaces: &[agent::Interface],
+) -> Vec<agent::Route> {
+    let source = |route: &agent::Route| {
+        interfaces
+            .iter()
+            .filter(|interface| interface.name == route.device)
+            .flat_map(|interface| &interface.ip_addresses)
+            .find(|ip| ip.family == route.family)
+            // The agent takes a source without prefix length as preferred source.
+            .map(|ip| format!("{}/0", ip.address))
+    };
+    routes
+        .into_iter()
+        .map(|route| match source(&route) {
+            Some(source) if route.source.is_empty() => agent::Route { source, ..route },
+            _ => route,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::device_cgroup_access_is_readonly;
+    use super::{device_cgroup_access_is_readonly, with_preferred_source};
+    use agent::{IPAddress, IPFamily, Interface, Route};
     use oci_spec::runtime::{
         Linux, LinuxBuilder, LinuxDeviceCgroup, LinuxDeviceCgroupBuilder, LinuxDeviceType,
         LinuxResourcesBuilder,
     };
     use rstest::rstest;
+
+    #[test]
+    fn restored_routes_prefer_the_current_address_of_their_interface() {
+        let ip = |family, address: &str| IPAddress {
+            family,
+            address: address.to_string(),
+            mask: "32".to_string(),
+        };
+        let interfaces = [Interface {
+            name: "eth0".to_string(),
+            ip_addresses: vec![ip(IPFamily::V4, "10.0.0.2"), ip(IPFamily::V6, "fd00::2")],
+            ..Default::default()
+        }];
+        let route = |device: &str, family, source: &str| Route {
+            device: device.to_string(),
+            family,
+            source: source.to_string(),
+            ..Default::default()
+        };
+        let sources: Vec<String> = with_preferred_source(
+            vec![
+                route("eth0", IPFamily::V4, ""),
+                route("eth0", IPFamily::V6, ""),
+                route("eth0", IPFamily::V4, "10.0.0.9/32"),
+                route("eth1", IPFamily::V4, ""),
+            ],
+            &interfaces,
+        )
+        .into_iter()
+        .map(|route| route.source)
+        .collect();
+        assert_eq!(sources, ["10.0.0.2/0", "fd00::2/0", "10.0.0.9/32", ""]);
+    }
 
     const MAJOR: i64 = 8;
     const MINOR: i64 = 0;

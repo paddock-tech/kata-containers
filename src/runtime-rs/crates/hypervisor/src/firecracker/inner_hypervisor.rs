@@ -16,6 +16,9 @@ use nix::mount::MsFlags;
 use tokio::fs;
 
 pub const FC_API_SOCKET_NAME: &str = "fc.sock";
+/// Jail dst names, mirroring `fc_api` cold-boot resource binds.
+const FC_KERNEL: &str = "vmlinux";
+const FC_ROOT_FS: &str = "rootfs";
 pub const FC_AGENT_SOCKET_NAME: &str = "kata.hvsock";
 pub const ROOT: &str = "root";
 
@@ -120,16 +123,16 @@ impl FcInner {
         self.prepare_vmm(self.netns.clone()).await?;
         self.state = VmmState::VmmServerReady;
         if self.restore_from_snapshot {
-            // Jailed Firecracker resolves snapshot paths inside its
-            // chroot; a host-absolute snapshot dir is invisible there.
-            // Bind-mount it into the jail root (read-only) so the load
-            // can use jail-relative paths. Fail closed on error: a
-            // load against an invisible path fails opaquely in FC.
-            if self.jailed {
-                if let Some(dir) = self.snapshot_dir.clone() {
-                    self.bind_snapshot_dir_into_jail(&dir)?;
-                }
-            }
+            // The snapshot references jail-relative resources created
+            // by a cold boot's prepare_vmm_resources (kernel, rootfs
+            // image, placeholder drives drive1..N). A load-only boot
+            // must recreate those jail files (binds only, no API
+            // PUTs) or FC fails with opaque Restore errors. Bind
+            // after the jailer has created the jail root (prepare_vmm
+            // spawned it); retry briefly for the root to appear.
+            // The snapshot dir itself is bound read-only so the load
+            // can use jail-relative paths.
+            self.prepare_restore_jail_resources().await?;
             // A snapshot load configures the VM from the state file;
             // boot-source/machine/drives/vsock PUTs are rejected on a
             // process that has not loaded yet only in the sense that
@@ -201,6 +204,49 @@ impl FcInner {
         } else {
             Err(anyhow!("the process has been reaped"))
         }
+    }
+
+
+    /// Recreate the jail-visible files a snapshot load needs, without
+    /// any boot-configuration API calls: bind kernel + rootfs image,
+    /// create placeholder drive files, and bind the snapshot dir
+    /// read-only at `/snapload`. No-op file-wise when not jailed
+    /// (host paths are directly visible), except ensuring placeholder
+    /// files exist under the vm root for symmetry.
+    async fn prepare_restore_jail_resources(&mut self) -> Result<()> {
+        if !self.jailed {
+            return Ok(());
+        }
+        let jail_root = Path::new(&self.vm_path).join(ROOT);
+        // The jailer creates the jail root asynchronously after spawn.
+        for _ in 0..100 {
+            if jail_root.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if !jail_root.exists() {
+            return Err(anyhow!(
+                "jail root {} did not appear after spawn",
+                jail_root.display()
+            ));
+        }
+        // Kernel + rootfs image binds (same dst names as cold boot).
+        self.get_resource(self.config.boot_info.kernel.as_str(), FC_KERNEL)?;
+        self.get_resource(self.config.boot_info.image.as_str(), FC_ROOT_FS)?;
+        // Placeholder drive files drive1..DRIVE_POOL_END (empty files,
+        // exactly as cold boot creates before registering them; the
+        // snapshot's device state references these paths).
+        for i in 1..crate::firecracker::fc_api::DRIVE_POOL_END {
+            let p = jail_root.join(format!("drive{i}"));
+            if !p.exists() {
+                let _ = std::fs::File::create(&p);
+            }
+        }
+        if let Some(dir) = self.snapshot_dir.clone() {
+            self.bind_snapshot_dir_into_jail(&dir)?;
+        }
+        Ok(())
     }
 
     /// Directory a `save_vm` writes into: the configured template

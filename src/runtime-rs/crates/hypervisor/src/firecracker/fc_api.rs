@@ -31,7 +31,7 @@ const FC_KERNEL: &str = "vmlinux";
 const FC_ROOT_FS: &str = "rootfs";
 const DRIVE_PREFIX: &str = "drive";
 // Slot zero is the guest OS root disk. Attachment slots start at one.
-const DRIVE_POOL_END: u64 = FIRECRACKER_DISK_POOL_SIZE as u64 + 1;
+pub(crate) const DRIVE_POOL_END: u64 = FIRECRACKER_DISK_POOL_SIZE as u64 + 1;
 
 impl FcInner {
     pub(crate) fn get_resource(&self, src: &str, dst: &str) -> Result<String> {

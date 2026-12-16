@@ -202,6 +202,16 @@ impl Sock for HybridVsock {
             .map_err(|err| anyhow!(err).context("guest RST acknowledgement deadline expired"))??;
             match status {
                 GuestRstStatus::Acknowledged => return Ok(()),
+                GuestRstStatus::Unsupported => {
+                    // Firecracker's vsock UDS protocol only understands
+                    // `connect <port>`, so it drops the query stream. Such a
+                    // backend never acknowledges a guest RST.
+                    debug!(
+                        sl!(),
+                        "hybrid vsock: guest RST acknowledgement unsupported for {:?}", self
+                    );
+                    return Ok(());
+                }
                 GuestRstStatus::Busy => {
                     tokio::time::sleep_until(std::cmp::min(
                         deadline,
@@ -256,6 +266,7 @@ fn parse_local_port(response: &str) -> Result<u32> {
 enum GuestRstStatus {
     Acknowledged,
     Busy,
+    Unsupported,
 }
 
 async fn query_guest_rst(uds: &str, local_port: u32, peer_port: u32) -> Result<GuestRstStatus> {
@@ -273,7 +284,7 @@ async fn query_guest_rst(uds: &str, local_port: u32, peer_port: u32) -> Result<G
         .await
         .context("read hvsock guest-RST query response")?;
     if bytes == 0 {
-        return Err(anyhow!("hvsock guest-RST query closed without a response"));
+        return Ok(GuestRstStatus::Unsupported);
     }
     match response.as_str() {
         "OK\n" => Ok(GuestRstStatus::Acknowledged),
@@ -437,6 +448,35 @@ mod tests {
             commands.lock().unwrap().as_slice(),
             ["query-rst 42 1024\n", "query-rst 42 1024\n"]
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn guest_rst_query_without_response_is_unsupported_not_an_error() {
+        // Firecracker's vsock UDS protocol only understands `connect`, so it
+        // drops a query stream without answering. The restore path must not
+        // fail on a backend that never acknowledges guest RSTs.
+        let path = socket_path("guest-rst-query-unsupported");
+        let listener = UnixListener::bind(&path).unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = commands.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut command = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut command)
+                .await
+                .unwrap();
+            server_commands.lock().unwrap().push(command);
+            // Drop without a response, like the Firecracker muxer.
+        });
+
+        let sock = HybridVsock::new(path.to_str().unwrap(), 1024);
+        sock.wait_guest_rst(42, 1024, Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(commands.lock().unwrap().as_slice(), ["query-rst 42 1024\n"]);
         let _ = std::fs::remove_file(path);
     }
 

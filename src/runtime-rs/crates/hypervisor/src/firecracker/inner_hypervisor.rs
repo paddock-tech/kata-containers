@@ -11,6 +11,8 @@ use kata_types::config::KATA_PATH;
 use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::path::{Path, PathBuf};
+use kata_sys_util::mount;
+use nix::mount::MsFlags;
 use tokio::fs;
 
 pub const FC_API_SOCKET_NAME: &str = "fc.sock";
@@ -118,6 +120,16 @@ impl FcInner {
         self.prepare_vmm(self.netns.clone()).await?;
         self.state = VmmState::VmmServerReady;
         if self.restore_from_snapshot {
+            // Jailed Firecracker resolves snapshot paths inside its
+            // chroot; a host-absolute snapshot dir is invisible there.
+            // Bind-mount it into the jail root (read-only) so the load
+            // can use jail-relative paths. Fail closed on error: a
+            // load against an invisible path fails opaquely in FC.
+            if self.jailed {
+                if let Some(dir) = self.snapshot_dir.clone() {
+                    self.bind_snapshot_dir_into_jail(&dir)?;
+                }
+            }
             // A snapshot load configures the VM from the state file;
             // boot-source/machine/drives/vsock PUTs are rejected on a
             // process that has not loaded yet only in the sense that
@@ -241,6 +253,52 @@ impl FcInner {
         Ok((memory, state))
     }
 
+
+    /// Jail-relative directory the snapshot dir is bind-mounted at
+    /// when jailed (`/<basename>` under the jail root). The load
+    /// request then uses jail-absolute paths, which Firecracker
+    /// resolves inside its chroot.
+    fn jail_snapshot_dir_name(&self) -> String {
+        // Fixed name: avoids leaking host path structure into the jail
+        // and collides with nothing the jailer creates.
+        "snapload".to_string()
+    }
+
+    /// Bind-mount `dir` (host) read-only into this VM's jail root at
+    /// `/snapload`, returning the jail-absolute path of the dir.
+    fn bind_snapshot_dir_into_jail(&self, dir: &Path) -> Result<PathBuf> {
+        self.bind_snapshot_dir_into_jail_ro(dir, true)
+    }
+
+    fn bind_snapshot_dir_into_jail_ro(&self, dir: &Path, readonly: bool) -> Result<PathBuf> {
+        let name = self.jail_snapshot_dir_name();
+        let target = Path::new(&self.vm_path).join(ROOT).join(&name);
+        std::fs::create_dir_all(&target)
+            .with_context(|| format!("create jail snapshot mountpoint {}", target.display()))?;
+        mount::bind_mount_unchecked(
+            dir.to_string_lossy().as_ref(),
+            target.to_string_lossy().as_ref(),
+            readonly,
+            MsFlags::MS_SLAVE,
+        )
+        .context("bind-mount snapshot dir into jail")?;
+        Ok(PathBuf::from(format!("/{name}")))
+    }
+
+    /// Translate a host snapshot path into the path Firecracker must
+    /// see: jail-relative when jailed (dir was bind-mounted), host path
+    /// otherwise.
+    fn fc_snapshot_path(&self, host_path: &Path) -> PathBuf {
+        if self.jailed {
+            if let Some(dir) = self.snapshot_dir.as_deref() {
+                if let Ok(rel) = host_path.strip_prefix(dir) {
+                    return PathBuf::from(format!("/{}/{}", self.jail_snapshot_dir_name(), rel.display()));
+                }
+            }
+        }
+        host_path.to_path_buf()
+    }
+
     /// Load the snapshot named by the per-pod annotation into the fresh
     /// Firecracker process (`PUT /snapshot/load`). The VM is left
     /// paused; the caller resumes it.
@@ -254,10 +312,10 @@ impl FcInner {
         // snapshot was taken against; Firecracker requires the
         // recorded name to exist unless overridden.
         let mut body = serde_json::json!({
-            "snapshot_path": state.to_string_lossy(),
+            "snapshot_path": self.fc_snapshot_path(&state).to_string_lossy(),
             "mem_backend": {
                 "backend_type": "File",
-                "backend_path": memory.to_string_lossy(),
+                "backend_path": self.fc_snapshot_path(&memory).to_string_lossy(),
             },
             "resume_vm": false,
             "clock_realtime": true,
@@ -297,6 +355,14 @@ impl FcInner {
             .context("pause Firecracker VM")
     }
 
+
+    fn fc_snapshot_path_save(&self, dir: &Path, host_path: &Path) -> PathBuf {
+        if let Ok(rel) = host_path.strip_prefix(dir) {
+            return PathBuf::from(format!("/{}/{}", self.jail_snapshot_dir_name(), rel.display()));
+        }
+        host_path.to_path_buf()
+    }
+
     pub(crate) async fn save_vm(&self) -> Result<()> {
         let dir = self.snapshot_save_dir().ok_or_else(|| {
             anyhow!(
@@ -316,10 +382,21 @@ impl FcInner {
         for path in [&memory, &state] {
             let _ = fs::remove_file(path).await;
         }
+        // Jailed Firecracker cannot see host paths; bind the save dir
+        // into the jail (writable) and address files jail-relative.
+        let (fc_state, fc_memory) = if self.jailed {
+            self.bind_snapshot_dir_into_jail_ro(&dir, false)?;
+            (
+                self.fc_snapshot_path_save(&dir, &state),
+                self.fc_snapshot_path_save(&dir, &memory),
+            )
+        } else {
+            (state.clone(), memory.clone())
+        };
         let body = serde_json::json!({
             "snapshot_type": "Full",
-            "snapshot_path": state.to_string_lossy(),
-            "mem_file_path": memory.to_string_lossy(),
+            "snapshot_path": fc_state.to_string_lossy(),
+            "mem_file_path": fc_memory.to_string_lossy(),
             "sync_snapshot_files": true,
         });
         info!(

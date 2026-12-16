@@ -21,6 +21,7 @@ use kata_types::{
 use nix::sched::{setns, CloneFlags};
 use persist::sandbox_persist::Persist;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
@@ -50,6 +51,18 @@ pub struct FcInner {
     pub(crate) capabilities: Capabilities,
     pub(crate) fc_process: Mutex<Option<Child>>,
     pub(crate) exit_notify: Option<mpsc::Sender<()>>,
+    /// Snapshot directory named by the per-pod snapshot annotation. When
+    /// set, this VM is restored from `<dir>/memory` + `<dir>/state`
+    /// instead of booting from the configured kernel/image.
+    pub(crate) snapshot_dir: Option<PathBuf>,
+    /// Whether `start_vm` must load a snapshot instead of instance-starting
+    /// a freshly configured VM.
+    pub(crate) restore_from_snapshot: bool,
+    /// (`iface_id`, tap name) pairs recorded while restoring, used as
+    /// Firecracker `network_overrides` at load time: the snapshot was
+    /// taken against a tap in the source pod's netns, the restored pod
+    /// has a new tap under a new name.
+    pub(crate) snapshot_network_overrides: Vec<(String, String)>,
 }
 
 impl FcInner {
@@ -75,6 +88,9 @@ impl FcInner {
             capabilities,
             fc_process: Mutex::new(None),
             exit_notify: Some(exit_notify),
+            snapshot_dir: None,
+            restore_from_snapshot: false,
+            snapshot_network_overrides: Vec::new(),
         }
     }
 
@@ -261,6 +277,9 @@ impl Persist for FcInner {
             capabilities: Capabilities::new(),
             fc_process: Mutex::new(None),
             exit_notify: Some(exit_notify),
+            snapshot_dir: None,
+            restore_from_snapshot: false,
+            snapshot_network_overrides: Vec::new(),
         })
     }
 }

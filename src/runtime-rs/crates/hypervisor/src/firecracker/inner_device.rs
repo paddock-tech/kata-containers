@@ -17,6 +17,68 @@ use serde_json::json;
 
 impl FcInner {
     pub(crate) async fn add_device(&mut self, device: DeviceType) -> Result<()> {
+        if self.restore_from_snapshot {
+            // The VM is configured by the state file at load time, so
+            // devices cannot be added as on a cold boot. Network taps
+            // are recorded as load overrides (the new pod's tap replaces
+            // the snapshot's). Everything else fails closed rather
+            // than silently dropping a device the guest expects:
+            // Firecracker has no post-load hotplug for these, and the
+            // bundled 1.17 API has no drive_overrides for block paths.
+            match &device {
+                DeviceType::Network(network) => {
+                    info!(
+                        sl(),
+                        "Snapshot restore: recording network override {} -> {}",
+                        network.device_id,
+                        network.config.host_dev_name
+                    );
+                    self.snapshot_network_overrides.push((
+                        network.device_id.clone(),
+                        network.config.host_dev_name.clone(),
+                    ));
+                    return Ok(());
+                }
+                DeviceType::BlockModern(block) => {
+                    // The resource manager re-adds the VM rootfs image
+                    // (index 0, read-only) on every boot. It is already
+                    // in the snapshot (drive `rootfs`), so tolerate the
+                    // duplicate when it names the configured image.
+                    // Any other block device would need a drive
+                    // override, which the bundled Firecracker (1.17)
+                    // does not offer: fail closed.
+                    let (path, readonly) = {
+                        let b = block.lock().await;
+                        (b.config.path_on_host.clone(), b.config.is_readonly)
+                    };
+                    let image = self.config.boot_info.image.clone();
+                    if readonly && !image.is_empty() && path == image {
+                        info!(
+                            sl(),
+                            "Snapshot restore: tolerating duplicate rootfs device {path}"
+                        );
+                        return Ok(());
+                    }
+                    return Err(anyhow!(
+                        "Firecracker snapshot restore cannot remap block device {path}: \\
+                         the bundled Firecracker API has no drive_overrides; \\
+                         restore requires the snapshot's drive paths to exist \\
+                         at their original locations"
+                    ));
+                }
+                DeviceType::HybridVsock(_) | DeviceType::Vsock(_) => {
+                    // Already in the snapshot; its UDS path is fixed up
+                    // by vsock_override at load time.
+                    info!(sl(), "Snapshot restore: tolerating duplicate vsock device");
+                    return Ok(());
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Firecracker snapshot restore does not support device {other:?}"
+                    ));
+                }
+            }
+        }
         if self.state == VmmState::NotReady {
             info!(sl(), "VMM not ready, queueing device {}", device);
 

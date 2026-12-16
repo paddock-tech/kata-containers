@@ -15,6 +15,7 @@ use anyhow::Context;
 use anyhow::Result;
 use async_trait::async_trait;
 use inner::FcInner;
+pub use inner_hypervisor::FC_SNAPSHOT_DIR_ANNOTATION;
 use kata_types::capabilities::Capabilities;
 use kata_types::capabilities::CapabilityBits;
 use persist::sandbox_persist::Persist;
@@ -63,10 +64,17 @@ impl Hypervisor for Firecracker {
         &self,
         id: &str,
         netns: Option<String>,
-        _annotations: &HashMap<String, String>,
+        annotations: &HashMap<String, String>,
         selinux_label: Option<String>,
     ) -> Result<()> {
         let mut inner = self.inner.write().await;
+        // Per-pod snapshot restore: an annotation naming an on-node
+        // snapshot directory makes start_vm load it instead of booting.
+        // Validated here (fail closed) before any VMM is spawned.
+        let snapshot_dir =
+            crate::firecracker::inner_hypervisor::snapshot_dir_from_annotations(annotations)?;
+        inner.snapshot_dir = snapshot_dir.clone();
+        inner.restore_from_snapshot = snapshot_dir.is_some();
         inner.prepare_vm(id, netns, selinux_label).await
     }
 
@@ -97,12 +105,12 @@ impl Hypervisor for Firecracker {
 
     async fn pause_vm(&self) -> Result<()> {
         let inner = self.inner.read().await;
-        inner.pause_vm()
+        inner.pause_vm().await
     }
 
     async fn resume_vm(&self) -> Result<()> {
         let inner = self.inner.read().await;
-        inner.resume_vm()
+        inner.resume_vm().await
     }
 
     async fn save_vm(&self) -> Result<()> {

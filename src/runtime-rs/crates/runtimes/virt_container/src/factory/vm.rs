@@ -11,6 +11,8 @@ use common::{message::Message, types::SandboxConfig, Sandbox, SandboxNetworkEnv}
 use hypervisor::Hypervisor;
 #[cfg(all(feature = "dragonball", target_arch = "x86_64"))]
 use hypervisor::{dragonball::Dragonball, HYPERVISOR_DRAGONBALL};
+#[cfg(has_firecracker)]
+use hypervisor::{firecracker::Firecracker, HYPERVISOR_NAME_FIRECRACKER};
 #[cfg(feature = "qemu")]
 use hypervisor::{qemu::Qemu, HYPERVISOR_QEMU};
 use kata_types::config::{Agent as AgentConfig, Hypervisor as HypervisorConfig, TomlConfig};
@@ -125,6 +127,13 @@ impl TemplateVm {
             #[cfg(has_cloud_hypervisor)]
             hypervisor::HYPERVISOR_NAME_CH => {
                 let h = hypervisor::ch::CloudHypervisor::new();
+                h.set_hypervisor_config(config.hypervisor_config.clone())
+                    .await;
+                Ok(Arc::new(h) as Arc<dyn Hypervisor>)
+            }
+            #[cfg(has_firecracker)]
+            HYPERVISOR_NAME_FIRECRACKER => {
+                let h = Firecracker::new();
                 h.set_hypervisor_config(config.hypervisor_config.clone())
                     .await;
                 Ok(Arc::new(h) as Arc<dyn Hypervisor>)

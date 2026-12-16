@@ -10,11 +10,59 @@ use kata_types::capabilities::Capabilities;
 use kata_types::config::KATA_PATH;
 use std::collections::HashSet;
 use std::iter::FromIterator;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 
 pub const FC_API_SOCKET_NAME: &str = "fc.sock";
 pub const FC_AGENT_SOCKET_NAME: &str = "kata.hvsock";
 pub const ROOT: &str = "root";
+
+/// Pod annotation naming the host directory that holds a Firecracker
+/// snapshot (`memory` + `state`) to restore this pod's VM from instead
+/// of booting it. The annotation carries a node-local path only, never
+/// customer data. Snapshots are trusted host state: the directory must
+/// be owned by the operator and is expected to have been unsealed onto
+/// the same node that took the snapshot (same kernel, same Firecracker
+/// version — snapshot format is binary-tied).
+pub const FC_SNAPSHOT_DIR_ANNOTATION: &str = "io.katacontainers.snapshot-dir";
+
+/// File name of the guest-memory image inside a snapshot directory,
+/// written by `save_vm` (Firecracker `mem_file_path`).
+pub const FC_SNAPSHOT_MEMORY_FILE: &str = "memory";
+/// File name of the VM state file inside a snapshot directory, written
+/// by `save_vm` (Firecracker `snapshot_path`).
+pub const FC_SNAPSHOT_STATE_FILE: &str = "state";
+
+/// Resolve the snapshot directory named by the per-pod annotation, if
+/// any. The annotation must name an absolute, existing directory:
+/// Firecracker loads `memory`/`state` from inside it, so a relative or
+/// missing path fails closed here rather than at load time.
+pub(crate) fn snapshot_dir_from_annotations(
+    annotations: &std::collections::HashMap<String, String>,
+) -> Result<Option<PathBuf>> {
+    let Some(raw) = annotations.get(FC_SNAPSHOT_DIR_ANNOTATION) else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(anyhow!("{FC_SNAPSHOT_DIR_ANNOTATION} annotation is empty"));
+    }
+    let dir = Path::new(raw);
+    if !dir.is_absolute() {
+        return Err(anyhow!(
+            "{FC_SNAPSHOT_DIR_ANNOTATION} must be an absolute path, got {raw:?}"
+        ));
+    }
+    let metadata =
+        std::fs::metadata(dir).with_context(|| format!("stat snapshot dir {}", dir.display()))?;
+    if !metadata.is_dir() {
+        return Err(anyhow!(
+            "{FC_SNAPSHOT_DIR_ANNOTATION} is not a directory: {}",
+            dir.display()
+        ));
+    }
+    Ok(Some(dir.to_path_buf()))
+}
 
 const HYBRID_VSOCK_SCHEME: &str = "hvsock";
 
@@ -69,6 +117,17 @@ impl FcInner {
 
         self.prepare_vmm(self.netns.clone()).await?;
         self.state = VmmState::VmmServerReady;
+        if self.restore_from_snapshot {
+            // A snapshot load configures the VM from the state file;
+            // boot-source/machine/drives/vsock PUTs are rejected on a
+            // process that has not loaded yet only in the sense that
+            // they would be discarded/redundant — Firecracker accepts
+            // load only on a fresh process, so configuring first would
+            // make the load fail. Skip straight to start_vm's load.
+            // The netns tap/drive devices are re-attached below as
+            // pending_devices recorded by add_device.
+            return Ok(());
+        }
         self.prepare_vmm_resources().await?;
         self.prepare_hvsock().await?;
         Ok(())
@@ -76,6 +135,14 @@ impl FcInner {
 
     pub(crate) async fn start_vm(&mut self, _timeout: i32) -> Result<()> {
         debug!(sl(), "Starting sandbox");
+        if self.restore_from_snapshot {
+            // LoadSnapshot leaves the VM paused; kata's sandbox flow
+            // expects a running VM after start_vm, so resume into it.
+            self.load_snapshot().await?;
+            self.resume_vm().await?;
+            self.state = VmmState::VmRunning;
+            return Ok(());
+        }
         let body: String = serde_json::json!({
             "action_type": "InstanceStart"
         })
@@ -124,18 +191,167 @@ impl FcInner {
         }
     }
 
-    pub(crate) fn pause_vm(&self) -> Result<()> {
-        warn!(sl(), "Pause VM: Not implemented");
-        Ok(())
+    /// Directory a `save_vm` writes into: the configured template
+    /// directory, following the Cloud Hypervisor backend
+    /// (`vm_template.memory_path`'s parent). Returns `None` when no
+    /// template directory is configured, in which case `save_vm` has
+    /// nowhere durable to write and must fail closed.
+    fn snapshot_save_dir(&self) -> Option<PathBuf> {
+        let memory_path = Path::new(&self.config.vm_template.memory_path);
+        let parent = memory_path.parent()?;
+        if parent.as_os_str().is_empty() {
+            return None;
+        }
+        Some(parent.to_path_buf())
+    }
+
+    /// Snapshot `dir`'s state file (`device_state_path` when it names a
+    /// file inside `dir`, else `<dir>/state`).
+    fn snapshot_state_path(&self, dir: &Path) -> PathBuf {
+        let device_state = Path::new(&self.config.vm_template.device_state_path);
+        let device_parent = device_state.parent().unwrap_or(Path::new(""));
+        if device_state.file_name().is_some() && device_parent == dir {
+            device_state.to_path_buf()
+        } else {
+            dir.join(FC_SNAPSHOT_STATE_FILE)
+        }
+    }
+
+    /// Snapshot `dir`'s memory file (`memory_path` when it names a file
+    /// inside `dir`, else `<dir>/memory`).
+    fn snapshot_memory_path(&self, dir: &Path) -> PathBuf {
+        let memory = Path::new(&self.config.vm_template.memory_path);
+        let memory_parent = memory.parent().unwrap_or(Path::new(""));
+        if memory.file_name().is_some() && memory_parent == dir {
+            memory.to_path_buf()
+        } else {
+            dir.join(FC_SNAPSHOT_MEMORY_FILE)
+        }
+    }
+
+    fn require_snapshot_files(&self, dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        let (memory, state) = (
+            self.snapshot_memory_path(dir),
+            self.snapshot_state_path(dir),
+        );
+        for path in [&memory, &state] {
+            std::fs::metadata(path)
+                .with_context(|| format!("snapshot artifact {} is missing", path.display()))?;
+        }
+        Ok((memory, state))
+    }
+
+    /// Load the snapshot named by the per-pod annotation into the fresh
+    /// Firecracker process (`PUT /snapshot/load`). The VM is left
+    /// paused; the caller resumes it.
+    pub(crate) async fn load_snapshot(&self) -> Result<()> {
+        let dir = self.snapshot_dir.clone().ok_or_else(|| {
+            anyhow!("snapshot restore requested but no snapshot dir is configured")
+        })?;
+        let (memory, state) = self.require_snapshot_files(&dir)?;
+
+        // The new pod's tap (in its own netns) is not the tap the
+        // snapshot was taken against; Firecracker requires the
+        // recorded name to exist unless overridden.
+        let mut body = serde_json::json!({
+            "snapshot_path": state.to_string_lossy(),
+            "mem_backend": {
+                "backend_type": "File",
+                "backend_path": memory.to_string_lossy(),
+            },
+            "resume_vm": false,
+            "clock_realtime": true,
+        });
+        if !self.snapshot_network_overrides.is_empty() {
+            body["network_overrides"] = serde_json::json!(self
+                .snapshot_network_overrides
+                .iter()
+                .map(|(iface_id, tap)| serde_json::json!({
+                    "iface_id": iface_id,
+                    "host_dev_name": tap,
+                }))
+                .collect::<Vec<_>>());
+        }
+        // The vsock UDS path is a property of this pod's vm_path.
+        let vsock_path = match self.jailed {
+            false => [self.vm_path.as_str(), FC_AGENT_SOCKET_NAME].join("/"),
+            true => FC_AGENT_SOCKET_NAME.to_string(),
+        };
+        body["vsock_override"] = serde_json::json!({ "uds_path": vsock_path });
+
+        info!(
+            sl(),
+            "Loading Firecracker snapshot state={} memory={}",
+            state.display(),
+            memory.display()
+        );
+        self.request_with_retry(hyper::Method::PUT, "/snapshot/load", body.to_string())
+            .await
+            .context("load Firecracker snapshot")
+    }
+
+    pub(crate) async fn pause_vm(&self) -> Result<()> {
+        let body: String = serde_json::json!({ "state": "Paused" }).to_string();
+        self.request_with_retry(hyper::Method::PATCH, "/vm", body)
+            .await
+            .context("pause Firecracker VM")
     }
 
     pub(crate) async fn save_vm(&self) -> Result<()> {
-        warn!(sl(), "Save VM: Not implemented");
+        let dir = self.snapshot_save_dir().ok_or_else(|| {
+            anyhow!(
+                "save_vm has no snapshot directory: set vm_template.memory_path \\
+                 (its parent is the snapshot directory)"
+            )
+        })?;
+        fs::create_dir_all(&dir)
+            .await
+            .with_context(|| format!("create snapshot dir {}", dir.display()))?;
+        let (memory, state) = (
+            self.snapshot_memory_path(&dir),
+            self.snapshot_state_path(&dir),
+        );
+        // Firecracker must own/truncate both files; remove stale ones
+        // so a partial previous snapshot never looks complete.
+        for path in [&memory, &state] {
+            let _ = fs::remove_file(path).await;
+        }
+        let body = serde_json::json!({
+            "snapshot_type": "Full",
+            "snapshot_path": state.to_string_lossy(),
+            "mem_file_path": memory.to_string_lossy(),
+            "sync_snapshot_files": true,
+        });
+        info!(
+            sl(),
+            "Creating Firecracker snapshot state={} memory={}",
+            state.display(),
+            memory.display()
+        );
+        self.request_with_retry(hyper::Method::PUT, "/snapshot/create", body.to_string())
+            .await
+            .context("create Firecracker snapshot")?;
+        // Publish complete only: both artifacts must exist and be
+        // non-empty before callers may treat the snapshot as restorable.
+        for path in [&memory, &state] {
+            let metadata = fs::metadata(path).await.with_context(|| {
+                format!("snapshot artifact {} missing after create", path.display())
+            })?;
+            if metadata.len() == 0 {
+                return Err(anyhow!(
+                    "snapshot artifact {} is empty after create",
+                    path.display()
+                ));
+            }
+        }
         Ok(())
     }
-    pub(crate) fn resume_vm(&self) -> Result<()> {
-        warn!(sl(), "Resume VM: Not implemented");
-        Ok(())
+
+    pub(crate) async fn resume_vm(&self) -> Result<()> {
+        let body: String = serde_json::json!({ "state": "Resumed" }).to_string();
+        self.request_with_retry(hyper::Method::PATCH, "/vm", body)
+            .await
+            .context("resume Firecracker VM")
     }
 
     pub(crate) async fn get_agent_socket(&self) -> Result<String> {
@@ -251,5 +467,154 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(firecracker.get_hypervisor_metrics().await.unwrap(), "");
         }
+    }
+
+    #[test]
+    fn snapshot_dir_annotation_must_be_absolute_existing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let annotations = std::collections::HashMap::from([(
+            FC_SNAPSHOT_DIR_ANNOTATION.to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(
+            snapshot_dir_from_annotations(&annotations).unwrap(),
+            Some(dir.path().to_path_buf())
+        );
+
+        // Fail closed on relative and missing paths: Firecracker would
+        // otherwise load from an attacker-chosen relative location.
+        for bad in ["relative/snap", "/nonexistent/fc-snapshot-dir"] {
+            let annotations = std::collections::HashMap::from([(
+                FC_SNAPSHOT_DIR_ANNOTATION.to_string(),
+                bad.to_string(),
+            )]);
+            assert!(
+                snapshot_dir_from_annotations(&annotations).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+
+        assert!(
+            snapshot_dir_from_annotations(&std::collections::HashMap::new())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Regression: pause/save/resume/load must speak the Firecracker
+    /// snapshot API (PATCH /vm, PUT /snapshot/create|load) instead of
+    /// the old silent no-op stubs, and save must refuse to publish a
+    /// snapshot into an unconfigured directory.
+    #[tokio::test]
+    async fn pause_save_resume_and_load_use_snapshot_api() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Empty};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::path::PathBuf as StdPathBuf;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_dir = tmp.path().join("snap");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        // The mock server below writes the artifacts on create, the
+        // way real Firecracker does (save_vm removes stale files
+        // first, so pre-creating would not survive).
+        let socket = tmp.path().join("fc.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (requests, mut received) = mpsc::unbounded_channel::<(String, String)>();
+        let snap_dir_for_server = snap_dir.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let snap_dir = snap_dir_for_server.clone();
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |request: Request<hyper::body::Incoming>| {
+                            let requests = requests.clone();
+                            let snap_dir = snap_dir.clone();
+                            async move {
+                                let method = request.method().to_string();
+                                let uri = request.uri().path().to_string();
+                                let body = request.into_body().collect().await.unwrap().to_bytes();
+                                let body_str = String::from_utf8_lossy(&body).into_owned();
+                                if uri == "/snapshot/create" {
+                                    let v: serde_json::Value =
+                                        serde_json::from_str(&body_str).unwrap();
+                                    for key in ["mem_file_path", "snapshot_path"] {
+                                        let path = v[key].as_str().unwrap();
+                                        std::fs::write(path, b"x").unwrap();
+                                    }
+                                    let _ = &snap_dir;
+                                }
+                                requests
+                                    .send((format!("{method} {uri}"), body_str))
+                                    .unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::NO_CONTENT)
+                                        .body(Empty::<Bytes>::new())
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut fc = FcInner::new(sender);
+        fc.asock_path = socket.to_string_lossy().into_owned();
+        fc.vm_path = tmp.path().to_string_lossy().into_owned();
+        fc.config.vm_template.memory_path = snap_dir
+            .join(FC_SNAPSHOT_MEMORY_FILE)
+            .to_string_lossy()
+            .into_owned();
+        fc.config.vm_template.device_state_path = snap_dir
+            .join(FC_SNAPSHOT_STATE_FILE)
+            .to_string_lossy()
+            .into_owned();
+
+        fc.pause_vm().await.unwrap();
+        let (line, body) = received.recv().await.unwrap();
+        assert_eq!(line, "PATCH /vm");
+        assert!(body.contains("\"Paused\""), "body: {body}");
+
+        fc.save_vm().await.unwrap();
+        let (line, body) = received.recv().await.unwrap();
+        assert_eq!(line, "PUT /snapshot/create");
+        assert!(body.contains("\"Full\""), "body: {body}");
+        assert!(
+            body.contains(&snap_dir.display().to_string()),
+            "body: {body}"
+        );
+
+        fc.resume_vm().await.unwrap();
+        let (line, body) = received.recv().await.unwrap();
+        assert_eq!(line, "PATCH /vm");
+        assert!(body.contains("\"Resumed\""), "body: {body}");
+
+        fc.snapshot_dir = Some(snap_dir.clone());
+        fc.snapshot_network_overrides = vec![("eth0".into(), "tap-new".into())];
+        fc.load_snapshot().await.unwrap();
+        let (line, body) = received.recv().await.unwrap();
+        assert_eq!(line, "PUT /snapshot/load");
+        assert!(body.contains("tap-new"), "body: {body}");
+        assert!(body.contains("clock_realtime"), "body: {body}");
+        assert!(body.contains("vsock_override"), "body: {body}");
+
+        // save with no configured directory must fail closed.
+        let (sender2, _r2) = mpsc::channel(1);
+        let mut fc2 = FcInner::new(sender2);
+        fc2.config.vm_template.memory_path = String::new();
+        assert!(fc2.save_vm().await.is_err());
+
+        server.abort();
+        let _ = StdPathBuf::new();
     }
 }

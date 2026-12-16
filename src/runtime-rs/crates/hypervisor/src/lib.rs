@@ -46,6 +46,7 @@ use kata_types::config::hypervisor::{
 };
 
 pub use kata_types::config::hypervisor::HYPERVISOR_NAME_CH;
+pub use kata_types::config::hypervisor::HYPERVISOR_NAME_FIRECRACKER;
 
 #[cfg(has_openvmm)]
 pub use kata_types::config::hypervisor::HYPERVISOR_NAME_OPENVMM;

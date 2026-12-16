@@ -149,6 +149,16 @@ impl Container {
         })
     }
 
+    /// Take over the container `guest_id` that a restored guest already runs.
+    pub async fn adopt(&self, guest_id: &str) -> Result<()> {
+        self.agent
+            .alias_container(&self.config.container_id, guest_id)
+            .await
+            .context("alias restored container")?;
+        self.inner.write().await.adopted = true;
+        Ok(())
+    }
+
     pub async fn create(&self, mut spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
         // process oci spec
         let mut inner = self.inner.write().await;

@@ -19,6 +19,7 @@ mod envd;
 pub mod factory;
 pub mod health_check;
 pub mod oom;
+mod restored;
 pub mod sandbox;
 pub mod sandbox_persist;
 pub mod vmm_process;

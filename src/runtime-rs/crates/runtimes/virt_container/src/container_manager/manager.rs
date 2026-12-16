@@ -32,6 +32,7 @@ use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
 
 use crate::container_manager::is_termination_signal;
 use crate::oom::CrioOomNotifier;
+use crate::restored::RestoredSandbox;
 
 use super::{logger_with_process, Container};
 
@@ -143,6 +144,14 @@ impl ContainerManager for VirtContainerManager {
             }
         }
 
+        let restored = RestoredSandbox::load(
+            &self.resource_manager.config().await.runtime.hypervisor_name,
+            &self.sandbox_annotations,
+        )?;
+        let guest_id = restored
+            .map(|restored| restored.guest_container_id(&spec).map(str::to_string))
+            .transpose()?;
+
         let mut containers = self.containers.write().await;
         self.oom_notifier
             .track(&config.container_id, &config.bundle, &spec)
@@ -151,8 +160,13 @@ impl ContainerManager for VirtContainerManager {
             .sandbox_annotations
             .get(KATA_ANNO_CFG_RUNTIME_ENVD)
             .map(String::as_str);
-        crate::envd::inject_if_enabled(&mut spec, envd_request);
-        if let Err(e) = container.create(spec, &self.sandbox_files).await {
+        let created = if let Some(guest_id) = guest_id {
+            container.adopt(&guest_id).await
+        } else {
+            crate::envd::inject_if_enabled(&mut spec, envd_request);
+            container.create(spec, &self.sandbox_files).await
+        };
+        if let Err(e) = created {
             if let Err(inner_e) = container.cleanup().await {
                 warn!(sl!(), "failed to cleanup container {:?}", inner_e);
             }

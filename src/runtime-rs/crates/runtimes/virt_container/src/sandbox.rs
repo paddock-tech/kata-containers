@@ -6,6 +6,7 @@
 
 use crate::health_check::HealthCheck;
 use crate::oom::CrioOomNotifier;
+use crate::restored::RestoredSandbox;
 use agent::kata::KataAgent;
 use agent::types::{KernelModule, SetPolicyRequest};
 use agent::{
@@ -1097,9 +1098,13 @@ impl VirtSandbox {
         Ok(configs)
     }
 
-    /// Reseeds a template-restored guest's RNG, which clones share with the snapshot.
-    async fn reseed_rng(agent: &dyn Agent, config: &HypervisorConfig) -> Result<()> {
-        if !config.vm_template.boot_from_template {
+    /// Reseeds a template- or snapshot-restored guest's RNG, which clones share with the snapshot.
+    async fn reseed_rng(
+        agent: &dyn Agent,
+        config: &HypervisorConfig,
+        restored: bool,
+    ) -> Result<()> {
+        if !config.vm_template.boot_from_template && !restored {
             return Ok(());
         }
         if config.security_info.confidential_guest {
@@ -1119,9 +1124,9 @@ impl VirtSandbox {
         Ok(())
     }
 
-    /// Sets a template-restored guest's clock, which stops while the template is paused.
-    async fn sync_time(agent: &dyn Agent, config: &HypervisorConfig) -> Result<()> {
-        if !config.vm_template.boot_from_template {
+    /// Sets a template- or snapshot-restored guest's clock, which stops while the template is paused.
+    async fn sync_time(agent: &dyn Agent, config: &HypervisorConfig, restored: bool) -> Result<()> {
+        if !config.vm_template.boot_from_template && !restored {
             return Ok(());
         }
         let now = SystemTime::now()
@@ -1517,6 +1522,11 @@ impl Sandbox for VirtSandbox {
                 .and_then(|process| process.selinux_label().clone())
         });
 
+        let restored = RestoredSandbox::load(
+            &self.resource_manager.config().await.runtime.hypervisor_name,
+            &sandbox_config.annotations,
+        )?;
+
         let prepared = self
             .hypervisor
             .prepare_vm(
@@ -1649,8 +1659,8 @@ impl Sandbox for VirtSandbox {
             .await
             .context(format!("connect to address {:?}", address))?;
         let hypervisor_config = self.hypervisor.hypervisor_config().await;
-        Self::reseed_rng(self.agent.as_ref(), &hypervisor_config).await?;
-        Self::sync_time(self.agent.as_ref(), &hypervisor_config).await?;
+        Self::reseed_rng(self.agent.as_ref(), &hypervisor_config, restored.is_some()).await?;
+        Self::sync_time(self.agent.as_ref(), &hypervisor_config, restored.is_some()).await?;
         self.set_agent_policy().await.context("set agent policy")?;
 
         self.resource_manager
@@ -1680,10 +1690,14 @@ impl Sandbox for VirtSandbox {
             kernel_modules,
         };
 
-        self.agent
-            .create_sandbox(req)
-            .await
-            .context("create sandbox")?;
+        // A restored guest already has its sandbox; creating a second one
+        // fails on the namespaces of the first.
+        if restored.is_none() {
+            self.agent
+                .create_sandbox(req)
+                .await
+                .context("create sandbox")?;
+        }
 
         inner.state = SandboxState::Running;
         inner.created_at = Some(std::time::SystemTime::now());

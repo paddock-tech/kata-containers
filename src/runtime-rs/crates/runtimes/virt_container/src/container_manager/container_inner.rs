@@ -36,6 +36,8 @@ pub struct ContainerInner {
     pub(crate) devices: Vec<String>, // device ids of devices hotplugged to the container
     pub(crate) linux_resources: Option<LinuxResources>,
     removed_from_agent: bool,
+    /// The container already runs in the guest, restored with its VM.
+    pub(crate) adopted: bool,
 }
 
 impl ContainerInner {
@@ -55,6 +57,7 @@ impl ContainerInner {
             devices: vec![],
             linux_resources,
             removed_from_agent: false,
+            adopted: false,
         }
     }
 
@@ -151,12 +154,14 @@ impl ContainerInner {
             .await
             .context("check state")?;
 
-        self.agent
-            .start_container(agent::ContainerID {
-                container_id: cid.container_id.clone(),
-            })
-            .await
-            .context("start container")?;
+        if !self.adopted {
+            self.agent
+                .start_container(agent::ContainerID {
+                    container_id: cid.container_id.clone(),
+                })
+                .await
+                .context("start container")?;
+        }
 
         self.set_state(ProcessStatus::Running).await;
 
